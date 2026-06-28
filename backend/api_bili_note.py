@@ -7,6 +7,7 @@ import re
 import subprocess
 import sys
 from dataclasses import dataclass
+from urllib.parse import quote
 from pathlib import Path
 from typing import Mapping
 
@@ -209,8 +210,20 @@ def resolve_open_path(req: OpenPathRequest, config: BiliNoteConfig) -> Path:
     return target
 
 
+def open_target_for_path(path: Path) -> Path:
+    if path.is_dir():
+        readme = path / "README.md"
+        if readme.is_file():
+            return readme
+    return path
+
+
 def build_open_command(path: Path) -> list[str]:
-    return ["open", str(path)]
+    target = open_target_for_path(path)
+    if target.suffix.lower() == ".md":
+        uri = "obsidian://open?path=" + quote(str(target), safe="/")
+        return ["open", uri]
+    return ["open", str(target)]
 
 
 @router.post("/open-path", response_model=OpenPathResponse)

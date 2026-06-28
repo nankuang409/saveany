@@ -11,6 +11,7 @@ from api_bili_note import (
     create_bili_note_paths,
     OpenPathRequest,
     build_open_command,
+    open_target_for_path,
     resolve_open_path,
     resolve_bili_note_script,
 )
@@ -143,12 +144,24 @@ class BiliNoteIntegrationTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 resolve_open_path(OpenPathRequest(path=str(outside)), config)
 
-    def test_build_open_command_uses_macos_open(self):
+    def test_open_target_for_path_uses_readme_for_archive_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Path(tmp) / "archive"
+            archive.mkdir()
+            readme = archive / "README.md"
+            readme.write_text("note", encoding="utf-8")
+
+            target = open_target_for_path(archive)
+
+            self.assertEqual(readme, target)
+
+    def test_build_open_command_uses_obsidian_for_markdown_files(self):
         path = Path("/tmp/report.md")
 
         command = build_open_command(path)
 
-        self.assertEqual(["open", str(path)], command)
+        self.assertEqual("open", command[0])
+        self.assertEqual("obsidian://open?path=/tmp/report.md", command[1])
 
 
 if __name__ == "__main__":
