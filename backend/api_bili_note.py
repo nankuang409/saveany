@@ -1,15 +1,17 @@
 """Bili Note integration API."""
 
 import asyncio
+import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
-from urllib.parse import quote
 from pathlib import Path
 from typing import Mapping
+from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
@@ -22,6 +24,7 @@ class BiliNoteConfig:
     script_path: Path
     archive_root: Path
     work_root: Path
+    obsidian_vault_root: Path
 
 
 @dataclass(frozen=True)
@@ -86,13 +89,17 @@ def resolve_bili_note_script(env: Mapping[str, str] | None = None) -> Path:
 
 def load_bili_note_config(env: Mapping[str, str] | None = None) -> BiliNoteConfig:
     env = env or os.environ
-    default_archive = Path.home() / "Documents" / "Notes" / "Bilibili"
+    default_vault = Path.home() / "Documents" / "Notes"
+    default_archive = default_vault / "Bilibili"
     default_work = Path(__file__).resolve().parent / "data" / "bili_note_work"
+    archive_root = Path(env.get("BILI_NOTE_OUTPUT_DIR", str(default_archive))).expanduser()
+    vault_root = Path(env.get("BILI_NOTE_OBSIDIAN_VAULT", str(archive_root.parent))).expanduser()
 
     return BiliNoteConfig(
         script_path=resolve_bili_note_script(env),
-        archive_root=Path(env.get("BILI_NOTE_OUTPUT_DIR", str(default_archive))).expanduser(),
+        archive_root=archive_root,
         work_root=Path(env.get("BILI_NOTE_WORK_DIR", str(default_work))).expanduser(),
+        obsidian_vault_root=vault_root,
     )
 
 
@@ -124,6 +131,47 @@ def create_bili_note_paths(source: str, title: str, config: BiliNoteConfig) -> B
         work_dir=config.work_root / sid,
         archive_dir=config.archive_root / f"{sid}_{title_slug}",
     )
+
+
+def obsidian_registry_path() -> Path:
+    return Path.home() / "Library" / "Application Support" / "obsidian" / "obsidian.json"
+
+
+def ensure_obsidian_vault(vault_root: Path, registry_path: Path | None = None) -> None:
+    vault_root = vault_root.expanduser().resolve()
+    obsidian_dir = vault_root / ".obsidian"
+    obsidian_dir.mkdir(parents=True, exist_ok=True)
+
+    registry_path = registry_path or obsidian_registry_path()
+    registry_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        data = json.loads(registry_path.read_text(encoding="utf-8")) if registry_path.is_file() else {}
+    except json.JSONDecodeError:
+        data = {}
+
+    vaults = data.get("vaults")
+    if not isinstance(vaults, dict):
+        vaults = {}
+        data["vaults"] = vaults
+
+    vault_path = str(vault_root)
+    for vault in vaults.values():
+        if isinstance(vault, dict) and vault.get("path") == vault_path:
+            return
+
+    key = safe_slug(vault_root.name, "notes")
+    if key in vaults:
+        key = f"{key}_{hashlib.sha1(vault_path.encode('utf-8')).hexdigest()[:8]}"
+    vaults[key] = {
+        "path": vault_path,
+        "ts": int(time.time() * 1000),
+        "open": True,
+    }
+    registry_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def note_path_for_archive(archive_dir: Path) -> Path:
+    return archive_dir / "README.md"
 
 
 def can_reuse_bili_note_run(paths: BiliNotePaths, *, include_comments: bool) -> bool:
@@ -203,9 +251,9 @@ def resolve_open_path(req: OpenPathRequest, config: BiliNoteConfig) -> Path:
     if not target.exists():
         raise ValueError("路径不存在")
 
-    allowed_roots = [config.archive_root.resolve(), config.work_root.resolve()]
-    if not any(_is_relative_to(target, root) for root in allowed_roots):
-        raise ValueError("只能打开 Bili Note 的材料包或报告路径")
+    allowed_root = config.archive_root.resolve()
+    if not _is_relative_to(target, allowed_root):
+        raise ValueError("只能打开 Obsidian vault 中的 Bili Note 材料")
 
     return target
 
@@ -218,10 +266,25 @@ def open_target_for_path(path: Path) -> Path:
     return path
 
 
-def build_open_command(path: Path) -> list[str]:
+def build_obsidian_uri(path: Path, vault_root: Path) -> str:
+    target = open_target_for_path(path).resolve()
+    vault_root = vault_root.expanduser().resolve()
+    try:
+        file_path = target.relative_to(vault_root).as_posix()
+    except ValueError:
+        return "obsidian://open?path=" + quote(str(target), safe="/")
+    return (
+        "obsidian://open?vault="
+        + quote(vault_root.name)
+        + "&file="
+        + quote(file_path, safe="/")
+    )
+
+
+def build_open_command(path: Path, vault_root: Path | None = None) -> list[str]:
     target = open_target_for_path(path)
     if target.suffix.lower() == ".md":
-        uri = "obsidian://open?path=" + quote(str(target), safe="/")
+        uri = build_obsidian_uri(target, vault_root) if vault_root else "obsidian://open?path=" + quote(str(target), safe="/")
         return ["open", uri]
     return ["open", str(target)]
 
@@ -229,8 +292,10 @@ def build_open_command(path: Path) -> list[str]:
 @router.post("/open-path", response_model=OpenPathResponse)
 async def open_path(req: OpenPathRequest) -> OpenPathResponse:
     try:
-        target = resolve_open_path(req, load_bili_note_config())
-        subprocess.run(build_open_command(target), check=True)
+        config = load_bili_note_config()
+        ensure_obsidian_vault(config.obsidian_vault_root)
+        target = resolve_open_path(req, config)
+        subprocess.run(build_open_command(target, config.obsidian_vault_root), check=True)
         return OpenPathResponse(success=True, path=str(target))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -250,12 +315,14 @@ async def generate_bili_note(req: BiliNoteRequest) -> BiliNoteResponse:
                 script_path=config.script_path,
                 archive_root=Path(req.output_dir).expanduser(),
                 work_root=config.work_root,
+                obsidian_vault_root=Path(req.output_dir).expanduser().parent,
             )
+        ensure_obsidian_vault(config.obsidian_vault_root)
         paths = create_bili_note_paths(req.url, req.title, config)
         paths.work_dir.mkdir(parents=True, exist_ok=True)
         paths.archive_dir.mkdir(parents=True, exist_ok=True)
 
-        report_path = paths.work_dir / "bili_note_run_report.md"
+        report_path = note_path_for_archive(paths.archive_dir)
         if not req.force and can_reuse_bili_note_run(paths, include_comments=req.include_comments):
             return BiliNoteResponse(
                 success=True,

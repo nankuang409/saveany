@@ -1,4 +1,5 @@
 import os
+import json
 import sys
 import tempfile
 import unittest
@@ -7,10 +8,13 @@ from pathlib import Path
 from api_bili_note import (
     BiliNoteConfig,
     build_bili_note_command,
+    build_obsidian_uri,
     can_reuse_bili_note_run,
     create_bili_note_paths,
     OpenPathRequest,
     build_open_command,
+    ensure_obsidian_vault,
+    note_path_for_archive,
     open_target_for_path,
     resolve_open_path,
     resolve_bili_note_script,
@@ -33,6 +37,7 @@ class BiliNoteIntegrationTest(unittest.TestCase):
                 script_path=Path(tmp) / "run_bili_note.py",
                 archive_root=Path(tmp) / "archive",
                 work_root=Path(tmp) / "work",
+                obsidian_vault_root=Path(tmp),
             )
 
             paths = create_bili_note_paths(
@@ -53,6 +58,7 @@ class BiliNoteIntegrationTest(unittest.TestCase):
                     script_path=Path(tmp) / "run_bili_note.py",
                     archive_root=Path(tmp) / "archive",
                     work_root=Path(tmp) / "work",
+                    obsidian_vault_root=Path(tmp),
                 ),
             )
             paths.work_dir.mkdir(parents=True)
@@ -69,6 +75,7 @@ class BiliNoteIntegrationTest(unittest.TestCase):
                     script_path=Path(tmp) / "run_bili_note.py",
                     archive_root=Path(tmp) / "archive",
                     work_root=Path(tmp) / "work",
+                    obsidian_vault_root=Path(tmp),
                 ),
             )
             paths.work_dir.mkdir(parents=True)
@@ -116,20 +123,21 @@ class BiliNoteIntegrationTest(unittest.TestCase):
         self.assertNotIn("--comments", command)
         self.assertNotIn("--force", command)
 
-    def test_resolve_open_path_allows_archive_and_work_roots(self):
+    def test_resolve_open_path_allows_archive_root(self):
         with tempfile.TemporaryDirectory() as tmp:
             config = BiliNoteConfig(
                 script_path=Path(tmp) / "run_bili_note.py",
                 archive_root=Path(tmp) / "archive",
                 work_root=Path(tmp) / "work",
+                obsidian_vault_root=Path(tmp),
             )
-            report = config.work_root / "BV1abc123456" / "bili_note_run_report.md"
-            report.parent.mkdir(parents=True)
-            report.write_text("report", encoding="utf-8")
+            note = config.archive_root / "BV1abc123456" / "README.md"
+            note.parent.mkdir(parents=True)
+            note.write_text("note", encoding="utf-8")
 
-            resolved = resolve_open_path(OpenPathRequest(path=str(report)), config)
+            resolved = resolve_open_path(OpenPathRequest(path=str(note)), config)
 
-            self.assertEqual(report.resolve(), resolved)
+            self.assertEqual(note.resolve(), resolved)
 
     def test_resolve_open_path_rejects_paths_outside_bili_note_roots(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -137,12 +145,22 @@ class BiliNoteIntegrationTest(unittest.TestCase):
                 script_path=Path(tmp) / "run_bili_note.py",
                 archive_root=Path(tmp) / "archive",
                 work_root=Path(tmp) / "work",
+                obsidian_vault_root=Path(tmp),
             )
             outside = Path(tmp) / "outside.md"
             outside.write_text("outside", encoding="utf-8")
 
             with self.assertRaises(ValueError):
                 resolve_open_path(OpenPathRequest(path=str(outside)), config)
+
+    def test_note_path_for_archive_points_to_readme(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Path(tmp) / "archive"
+            archive.mkdir()
+
+            note_path = note_path_for_archive(archive)
+
+            self.assertEqual(archive / "README.md", note_path)
 
     def test_open_target_for_path_uses_readme_for_archive_directory(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -162,6 +180,24 @@ class BiliNoteIntegrationTest(unittest.TestCase):
 
         self.assertEqual("open", command[0])
         self.assertEqual("obsidian://open?path=/tmp/report.md", command[1])
+
+    def test_build_obsidian_uri_uses_vault_and_relative_file(self):
+        path = Path("/tmp/Notes/Bilibili/BV1abc/README.md")
+
+        uri = build_obsidian_uri(path, Path("/tmp/Notes"))
+
+        self.assertEqual("obsidian://open?vault=Notes&file=Bilibili/BV1abc/README.md", uri)
+
+    def test_ensure_obsidian_vault_creates_obsidian_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "Notes"
+            registry = Path(tmp) / "obsidian.json"
+
+            ensure_obsidian_vault(root, registry)
+
+            self.assertTrue((root / ".obsidian").is_dir())
+            data = json.loads(registry.read_text(encoding="utf-8"))
+            self.assertEqual(str(root.resolve()), data["vaults"]["Notes"]["path"])
 
 
 if __name__ == "__main__":
